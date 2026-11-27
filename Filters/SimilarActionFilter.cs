@@ -158,7 +158,7 @@ public sealed class SimilarActionFilter(
 
         return RemoteTitles.Lead(
             titles,
-            t => remoteTitles.Matches(list.Held, t),
+            t => remoteTitles.Matches(list.Held, t, user?.Id),
             hidden,
             user,
             limit,

@@ -120,34 +120,30 @@ public sealed class GelatoManager(
         return cache.TryGet(GelatoCache.Search, $"meta:{guid}", out StremioMeta? value) ? value : null;
     }
 
-    public void RemoveStremioMeta(Guid guid)
-    {
-        cache.Remove(GelatoCache.Search, $"meta:{guid}");
-    }
-
     /// <summary>
     /// Remembers which library item a search result became. A client that opened the result keeps
     /// its id in the page URL, and asks for the page, images, seasons, episodes and playback with
     /// it long after the result's metadata was dropped from the cache.
     /// </summary>
-    public void RememberInsertedId(Guid searchId, Guid itemId)
+    internal void RememberInsertedId(Guid searchId, Guid itemId, Guid viewerId)
     {
-        cache.Set(GelatoCache.Search, $"inserted:{searchId}", itemId, TimeSpan.FromHours(24));
+        if (searchId != itemId)
+            cache.Set(GelatoCache.Search, $"inserted:{viewerId}:{searchId}", itemId, StremioMetaTtl);
     }
 
     /// <summary>
     /// The item a search result became, while it exists: once it is deleted the result is a
     /// search result again, and opening it inserts anew.
     /// </summary>
-    public Guid? GetInsertedId(Guid searchId)
+    internal Guid? GetInsertedId(Guid searchId, Guid viewerId)
     {
-        if (!cache.TryGet(GelatoCache.Search, $"inserted:{searchId}", out Guid itemId))
+        if (!cache.TryGet(GelatoCache.Search, $"inserted:{viewerId}:{searchId}", out Guid itemId))
             return null;
 
         if (libraryManager.GetItemById(itemId) is not null)
             return itemId;
 
-        cache.Remove(GelatoCache.Search, $"inserted:{searchId}");
+        cache.Remove(GelatoCache.Search, $"inserted:{viewerId}:{searchId}");
         return null;
     }
 
@@ -439,11 +435,11 @@ public sealed class GelatoManager(
         // remembered for the redirect, which runs before anything else: the copy would never
         // be made.
         if (
-            GetInsertedId(searchId) is { } inserted
+            GetInsertedId(searchId, userId) is { } inserted
             && libraryManager.GetItemById(inserted) is { } item
             && !item.HasStremioId()
         )
-            cache.Remove(GelatoCache.Search, $"inserted:{searchId}");
+            cache.Remove(GelatoCache.Search, $"inserted:{userId}:{searchId}");
     }
 
     /// <summary>Whether opening the search result adds a copy of a title held as a file.</summary>
@@ -1902,6 +1898,8 @@ public sealed class GelatoManager(
             streamItem.SetPrimaryVersionId(video.Id);
             CopyVersionMetadata(video, streamItem);
             streamItem.Path = path;
+            streamItem.IsShortcut = false;
+            streamItem.ShortcutPath = string.Empty;
             streamItem.IsVirtualItem = false;
             streamItem.SetParent(parent);
 

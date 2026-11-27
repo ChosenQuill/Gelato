@@ -21,6 +21,7 @@ public sealed class ImageResourceFilter(
     IHttpClientFactory http,
     GelatoManager manager,
     ILibraryManager libraryManager,
+    IUserManager userManager,
     IApplicationPaths appPaths,
     ILogger<ImageResourceFilter> log,
     GelatoCache cache
@@ -57,7 +58,10 @@ public sealed class ImageResourceFilter(
         }
 
         // The search result was opened and inserted: its images are the item's now.
-        if (manager.GetInsertedId(guid) is { } insertedId)
+        if (ctx.HttpContext.TryGetAuthenticatedViewerId(out var viewerId)
+            && userManager.GetUserById(viewerId) is { } viewer
+            && manager.GetInsertedId(guid, viewerId) is { } insertedId
+            && libraryManager.GetItemById<BaseItem>(insertedId, viewer) is not null)
         {
             routeValues["itemId"] = insertedId.ToString("N");
             await NotFoundOrNext(ctx, next, insertedId);

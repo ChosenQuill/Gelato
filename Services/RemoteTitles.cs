@@ -303,7 +303,8 @@ public sealed class RemoteTitles(
     /// </summary>
     public IReadOnlyList<BaseItem> Matches(
         IReadOnlyDictionary<string, Guid[]> held,
-        StandIn title
+        StandIn title,
+        Guid? viewerId
     )
     {
         var matches = held.TryGetValue(title.Meta.Id, out var ids)
@@ -314,7 +315,8 @@ public sealed class RemoteTitles(
             : [];
         if (
             matches.Count == 0
-            && manager.GetInsertedId(StremioUri.FromBaseItem(title.Item)!.ToGuid()) is { } opened
+            && viewerId is { } viewer
+            && manager.GetInsertedId(StremioUri.FromBaseItem(title.Item)!.ToGuid(), viewer) is { } opened
             && libraryManager.GetItemById(opened) is { } openedItem
         )
             return [openedItem];
