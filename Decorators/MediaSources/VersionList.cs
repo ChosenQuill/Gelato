@@ -44,9 +44,10 @@ internal sealed class VersionList(
     {
         var manager = _manager.Value;
         _log.LogDebug("GetStaticMediaSources {Id}", item.Id);
-        var userId =
-            user?.Id
-            ?? _http.ReadRequest(ctx => ctx.TryGetUserId(out var id) ? id : Guid.Empty, Guid.Empty);
+        var native = _http.ReadRequest(ctx => ctx.GetActionName().IsNativeVideoStreamAction(), false);
+        var userId = native
+            ? _http.ReadRequest(ctx => ctx.TryGetAuthenticatedViewerId(out var id) ? id : Guid.Empty, Guid.Empty)
+            : user?.Id ?? _http.ReadRequest(ctx => ctx.TryGetUserId(out var id) ? id : Guid.Empty, Guid.Empty);
 
         var cfg = GelatoPlugin.Instance!.GetConfig(userId);
         if (
@@ -161,7 +162,7 @@ internal sealed class VersionList(
 
         var versions = streamRows
             .Where(x =>
-                userId == Guid.Empty
+                (!native && userId == Guid.Empty)
                 || (x.GelatoData<List<Guid>>("userIds")?.Contains(userId) ?? false)
             )
             .Select(row =>

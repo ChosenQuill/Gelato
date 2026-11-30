@@ -30,17 +30,20 @@ public class InsertActionFilter(
         ActionExecutionDelegate inner
     )
     {
+        var viewer = ctx.HttpContext.TryGetAuthenticatedViewerId(out var viewerId)
+            ? userManager.GetUserById(viewerId)
+            : null;
+
         // The action runs with the media source it names kept for the request (see
         // KeepMediaSourceId), taken after the ids below are redirected.
         Task<ActionExecutedContext> next()
         {
             // A client plays the version it listed, whose row a stream sync may have replaced
             // since. Not for writes: deleting a version that is gone must not delete another.
-            if (ctx.IsPlayOrReadRequest())
+            if (viewer is not null && ctx.IsPlayOrReadRequest())
             {
-                var asking = ctx.TryGetUserId(out var id) ? id : Guid.Empty;
                 ctx.RedirectReplacedRows(
-                    row => manager.ReplacementFor(row, asking),
+                    row => manager.ReplacementFor(row, viewer.Id),
                     ctx.NamesSourceAsItem()
                 );
             }
@@ -48,24 +51,26 @@ public class InsertActionFilter(
             return inner();
         }
 
-        // An add to a collection or a playlist, or the creation of one, names its items in a list,
-        // and nothing has to have opened them: a multi-select or a script sends search results as
-        // they are. Each one goes into the library first, so the redirect below knows an item for
-        // every id. Jellyfin answered 400 for such a collection add, and 204 for a playlist add
-        // that added nothing.
+        if (viewer is null && ctx.GetActionName().IsNativeVideoStreamAction())
+        {
+            await next();
+            return;
+        }
+
+        // Group additions use their resolved ids in this request, including API-key requests
+        // for which no persistent viewer alias should be created.
         if (ctx.IsGroupAddAction())
-            await MaterializeIdListAsync(ctx);
+            await MaterializeIdListAsync(ctx, viewer);
 
         // A client that opened a search result keeps the result's id in its page URL: the
         // reload, images, seasons, episodes, similar items and playback all name it. Every such
         // id goes to the item the result became, whatever the action. Not to one this user cannot
         // see: a title opened into the user's own folder that a catalog import took back to a
         // library the user cannot open answered 404. That id goes on below as a search result.
-        var viewer = ctx.TryGetUserId(out var viewerId) ? userManager.GetUserById(viewerId) : null;
         if (
-            ctx.RedirectGuids(searchId =>
-                manager.GetInsertedId(searchId) is { } id
-                && (viewer is null || libraryManager.GetItemById<BaseItem>(id, viewer) is not null)
+            viewer is not null && ctx.RedirectGuids(searchId =>
+                manager.GetInsertedId(searchId, viewer.Id) is { } id
+                && libraryManager.GetItemById<BaseItem>(id, viewer) is not null
                     ? id
                     : null
             )
@@ -111,15 +116,22 @@ public class InsertActionFilter(
         }
 
         var copy = manager.IsSearchCopy(userId, guid);
-        // A season or episode listing names its series as seriesId, which ReplaceGuid leaves.
+        // A season or episode listing may name its series instead of itemId.
         void Redirect(Guid to)
         {
-            ctx.ReplaceGuid(to);
+            if (viewer is not null)
+                manager.RememberInsertedId(guid, to, viewer.Id);
             ctx.RedirectGuids(g => g == guid ? to : null);
+            ctx.ReplaceGuid(to);
         }
 
         if (FindExisting(guid, stremioMeta, userId, user, copy) is { } existing)
         {
+            if (libraryManager.GetItemById<BaseItem>(existing.Id, user) is null)
+            {
+                ctx.Result = new NotFoundResult();
+                return;
+            }
             Redirect(existing.Id);
             await next();
             return;
@@ -282,26 +294,31 @@ public class InsertActionFilter(
     /// there already. An id that is no search result, or one that cannot be put in, is left as
     /// it is and reaches Jellyfin unchanged.
     /// </summary>
-    private async Task MaterializeIdListAsync(ActionExecutingContext ctx)
+    private async Task MaterializeIdListAsync(ActionExecutingContext ctx, User? viewer)
     {
         if (!ctx.TryGetUserId(out var userId) || userManager.GetUserById(userId) is not { } user)
             return;
 
+        var resolved = new Dictionary<Guid, Guid>();
         foreach (var guid in ctx.GetIdList())
         {
-            if (
-                manager.GetInsertedId(guid) is not null
-                || manager.GetStremioMeta(guid) is not { } stremioMeta
-            )
+            if (viewer is not null && manager.GetInsertedId(guid, viewer.Id) is not null)
+                continue;
+            if (manager.GetStremioMeta(guid) is not { } stremioMeta)
                 continue;
 
             var copy = manager.IsSearchCopy(userId, guid);
-            if (
-                FindExisting(guid, stremioMeta, userId, user, copy) is null
-                && await AllowsAsync(guid, stremioMeta, userId, user, ctx.HttpContext.RequestAborted)
-            )
-                await InsertAsync(guid, stremioMeta, userId, user, copy);
+            var item = FindExisting(guid, stremioMeta, userId, user, copy);
+            if (item is null && await AllowsAsync(guid, stremioMeta, userId, user, ctx.HttpContext.RequestAborted))
+                item = await InsertAsync(guid, stremioMeta, userId, user, copy);
+            if (item is null || libraryManager.GetItemById<BaseItem>(item.Id, user) is null)
+                continue;
+
+            resolved[guid] = item.Id;
+            if (viewer is not null)
+                manager.RememberInsertedId(guid, item.Id, viewer.Id);
         }
+        ctx.RedirectGuids(guid => resolved.TryGetValue(guid, out var id) ? id : null);
     }
 
     /// <summary>
@@ -364,7 +381,6 @@ public class InsertActionFilter(
             return null;
 
         log.LogInformation("Media already exists; redirecting to canonical id {Id}", existing.Id);
-        manager.RememberInsertedId(guid, existing.Id);
         return existing;
     }
 
@@ -417,12 +433,6 @@ public class InsertActionFilter(
             copy,
             pending
         );
-        if (baseItem is not null)
-        {
-            manager.RememberInsertedId(guid, baseItem.Id);
-            manager.RemoveStremioMeta(guid);
-        }
-
         return baseItem;
     }
 

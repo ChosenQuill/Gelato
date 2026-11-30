@@ -4,6 +4,7 @@ using Gelato.Services;
 using Jellyfin.Data.Enums;
 using Jellyfin.Database.Implementations.Entities;
 using Jellyfin.Extensions;
+using MediaBrowser.Common.Extensions;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Model.Dto;
@@ -21,6 +22,7 @@ internal sealed class PlaybackPreparation(
     MediaSourceManagerDecorator decorator,
     IMediaSourceManager inner,
     ILibraryManager libraryManager,
+    IUserManager userManager,
     ILogger<MediaSourceManagerDecorator> log,
     IHttpContextAccessor http,
     Lazy<GelatoManager> manager,
@@ -68,6 +70,26 @@ internal sealed class PlaybackPreparation(
         CancellationToken ct
     )
     {
+        if (_http.ReadRequest(ctx => ctx.GetActionName().IsNativeVideoStreamAction(), false))
+        {
+            var viewerId = _http.ReadRequest(
+                ctx => ctx.TryGetAuthenticatedViewerId(out var id) ? id : Guid.Empty,
+                Guid.Empty
+            );
+            var viewer = viewerId == Guid.Empty ? null : userManager.GetUserById(viewerId);
+            if (item.IsGelatoPlaybackItem()
+                && (viewer is null
+                    || _libraryManager.GetItemById<BaseItem>(item.PrimaryVersionOrSelf(_libraryManager).Id, viewer) is null
+                    || (item.IsStreamRow() && item.GelatoData<List<Guid>>("userIds")?.Contains(viewerId) != true)))
+            {
+                throw new ResourceNotFoundException("Gelato media is not available for this viewer.");
+            }
+
+            // Jellyfin passes a null user on these routes. A prepared source can only be
+            // reused by the same authenticated viewer, after the library check above.
+            user = viewer ?? user;
+        }
+
         if (
             item.GetBaseItemKind() is not (BaseItemKind.Movie or BaseItemKind.Episode)
             || _http.ReadRequest(ctx => ctx.IsPlaybackInfoAction(), false)
@@ -176,7 +198,7 @@ internal sealed class PlaybackPreparation(
                 .ConfigureAwait(false);
         }
 
-        var manager = _manager.Value;
+        var native = !preProbe && _http.ReadRequest(ctx => ctx.GetActionName().IsNativeVideoStreamAction(), false);
         var sources = decorator.GetStaticMediaSources(item, enablePathSubstitution, user);
 
         requestedSourceId ??= _http.ReadRequest(
@@ -227,8 +249,12 @@ internal sealed class PlaybackPreparation(
         }
 
         var selected = SelectByIdOrFirst(sources, mediaSourceId);
-        if (selected is null)
-            return sources;
+        if (selected is null || (item.IsGelatoPlaybackItem() && PreProbes.IsPlaceholder(selected)))
+            return item.IsGelatoPlaybackItem() ? Unavailable(native) : sources;
+        if (native && item.IsGelatoPlaybackItem() && requestedSourceId is not null
+            && (!Guid.TryParse(requestedSourceId, out var requested) ||
+                (requested != item.Id && (!Guid.TryParse(selected.Id, out var matching) || matching != requested))))
+            return Unavailable(native);
 
         // A pre-probe is for the row it was scheduled for. A sync since may have made another row
         // the default (the first source carries the movie's id): the visit that synced pre-probes
@@ -285,8 +311,8 @@ internal sealed class PlaybackPreparation(
         {
             sources = decorator.GetStaticMediaSources(owner, enablePathSubstitution, user);
             selected = Select(sources);
-            if (selected is null)
-                return sources;
+            if (selected is null || PreProbes.IsPlaceholder(selected))
+                return Unavailable(native);
         }
 
         // Ahead of playback only the source that was asked for is prepared. When the title's rows
@@ -340,7 +366,7 @@ internal sealed class PlaybackPreparation(
         var needsProbe =
             !PreProbes.IsPlaceholder(selected)
             && (
-                NeedsProbe(selected, owner)
+                NeedsProbe(selected)
                 || (fromRemuxDb && RemuxDbMapper.LacksPlaybackInfo(selected.MediaStreams))
             )
             && !(
@@ -360,10 +386,21 @@ internal sealed class PlaybackPreparation(
             var segmentTask = segmentLookups.IsDue(owner, libraryOptions)
                 ? decorator.Segments.RunSegmentProvidersAsync(owner, libraryOptions, ct)
                 : Task.CompletedTask;
-            var metadataTask = decorator.Probe.ProbeStreamAsync((Video)owner, selected.Path, ct);
-            //  var subtitleTask = DownloadSubtitles((Video)owner, ct);
+            var metadataTask = decorator.Probe.ProbeStreamAsync((Video)owner, ct);
 
             await Task.WhenAll(metadataTask, segmentTask).ConfigureAwait(false);
+            if (!await metadataTask.ConfigureAwait(false))
+            {
+                if (remuxDbStreams is not null)
+                    remuxDb.RestoreStreams(owner.Id, remuxDbStreams);
+                decorator.Failover.MarkDead(probeKey);
+                if (preProbe)
+                    decorator.PreProbes.MarkPreProbeFailed(probeKey);
+                return canMoveOn
+                    ? await GetPlaybackMediaSourcesCore(item, user, allowMediaProbe,
+                        enablePathSubstitution, requestedSourceId, false, ct).ConfigureAwait(false)
+                    : Unavailable(native);
+            }
 
             // The debrid service's clip: its runtime and tracks are not saved on the row, so the
             // row is neither listed as a clip nor kept with the clip's details once the file is
@@ -409,7 +446,7 @@ internal sealed class PlaybackPreparation(
             var probed = refreshed.FirstOrDefault(s => PreProbes.PreProbeKey(s) == probeKey);
 
             // Still unprobed after its probe: a dead link, left alone for a while.
-            if (preProbe && (probed is null || NeedsProbe(probed, owner)))
+            if (preProbe && (probed is null || NeedsProbe(probed)))
                 decorator.PreProbes.MarkPreProbeFailed(probeKey);
 
             // No video at all: a dead stream, which a playback that may moves on from. One that
@@ -445,7 +482,7 @@ internal sealed class PlaybackPreparation(
                 && probed is not null
                 && selected is not null
                 && PreProbes.PreProbeKey(selected) != probeKey
-                && NeedsProbe(selected, ResolveOwnerFor(selected, item))
+                && NeedsProbe(selected)
             )
             {
                 return await GetPlaybackMediaSourcesCore(
@@ -460,8 +497,8 @@ internal sealed class PlaybackPreparation(
                     .ConfigureAwait(false);
             }
 
-            if (selected is null)
-                return refreshed;
+            if (selected is null || PreProbes.IsPlaceholder(selected))
+                return Unavailable(native);
         }
         else
         {
@@ -537,22 +574,15 @@ internal sealed class PlaybackPreparation(
     internal static bool HasVideo(MediaSourceInfo s) =>
         s.MediaStreams?.Any(ms => ms.Type == MediaStreamType.Video) ?? false;
 
-    internal static bool NeedsProbe(MediaSourceInfo s) =>
-        !HasVideo(s) || (s.RunTimeTicks ?? 0) < TimeSpan.FromMinutes(2).Ticks;
+    internal static bool NeedsProbe(MediaSourceInfo source) =>
+        string.IsNullOrWhiteSpace(source.Container) || !HasVideo(source) || (source.RunTimeTicks ?? 0) <= 0;
 
-    /// <summary>
-    /// <see cref="NeedsProbe(MediaSourceInfo)"/>, except for a short row its probe found to be
-    /// short: a trailer the addon listed first, or a debrid's clip for a file it does not have
-    /// yet. Probing it again found the same clip, 0.7 s at PlaybackInfo and again at the master
-    /// playlist of every play. The debrid's clip stays one at later plays and is listed last
-    /// (<see cref="VersionOrder.IsShortClip"/>).
-    /// </summary>
-    internal static bool NeedsProbe(MediaSourceInfo s, BaseItem owner) =>
-        !HasVideo(s)
-        || (
-            (s.RunTimeTicks ?? 0) < TimeSpan.FromMinutes(2).Ticks
-            && owner.GelatoData<string>("mediaInfo") != RemuxDbService.SourceProbe
-        );
+    private static IReadOnlyList<MediaSourceInfo> Unavailable(bool native)
+    {
+        if (native)
+            throw new ResourceNotFoundException("Gelato found no playable source for this item.");
+        return [];
+    }
 
     /// <summary>
     /// The source with the id, or the first one. A movie/episode's first stream is listed with

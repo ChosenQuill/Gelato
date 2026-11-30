@@ -431,6 +431,7 @@ public static class ActionContextExtensions
             // GetVideoStream. Clients that play /Videos/{id}/stream.mkv would otherwise get a 404
             // for a search result that was never opened, because nothing materializes it.
             "GetVideoStreamByContainer",
+            "GetMasterHlsVideoPlaylist",
             "GetDownload",
             "GetSubtitleWithTicks",
             // The breadcrumb of a details page. jellyfin-web asks for it before it asks for the
@@ -590,6 +591,10 @@ public static class ActionContextExtensions
     public static bool IsPlaybackInfoAction(this HttpContext? ctx) =>
         ctx?.GetActionName() is { } actionName && PlaybackInfoActionNames.Contains(actionName);
 
+    internal static bool IsNativeVideoStreamAction(this string? actionName) =>
+        actionName is "GetVideoStream" or "GetVideoStreamByContainer" or "GetMasterHlsVideoPlaylist"
+            or "GetVariantHlsVideoPlaylist" or "GetHlsVideoSegment";
+
     /// <summary>
     /// Whether the request is one that plays the item: playback info or a video stream. Not a
     /// download: a client downloading everything must not take the place of someone pressing play.
@@ -607,6 +612,7 @@ public static class ActionContextExtensions
         ctx.GetActionName() is { } actionName
         && (
             PlaybackInfoActionNames.Contains(actionName)
+            || actionName.IsNativeVideoStreamAction()
             || actionName.Equals("GetItem", StringComparison.OrdinalIgnoreCase)
             || actionName.Equals("GetItemLegacy", StringComparison.OrdinalIgnoreCase)
         );
@@ -860,8 +866,8 @@ public static class ActionContextExtensions
             if (raw?.ToString() is { } s && Guid.TryParse(s, out var g) && map(g) is { } to)
             {
                 ctx.RouteData.Values[key] = to.ToString("N");
-                if (ctx.ActionArguments.ContainsKey(key))
-                    ctx.ActionArguments[key] = to;
+                if (ctx.ActionArguments.TryGetValue(key, out var argument))
+                    ctx.ActionArguments[key] = argument is string ? to.ToString("N") : to;
                 ctx.HttpContext.Items["GuidResolved"] = to;
                 changed = true;
             }
@@ -873,6 +879,11 @@ public static class ActionContextExtensions
             {
                 case Guid g when map(g) is { } to:
                     ctx.ActionArguments[key] = to;
+                    changed = true;
+                    break;
+                case string id when key.Equals("MediaSourceId", StringComparison.OrdinalIgnoreCase)
+                    && Guid.TryParse(id, out var sourceId) && map(sourceId) is { } source:
+                    ctx.ActionArguments[key] = source.ToString("N");
                     changed = true;
                     break;
                 case Guid[] ids when ids.Any(g => map(g) is not null):
@@ -1028,6 +1039,19 @@ public static class ActionContextExtensions
         }
 
         ctx.HttpContext.Items["GuidResolved"] = value;
+    }
+
+    internal static bool TryGetAuthenticatedViewerId(this HttpContext ctx, out Guid userId)
+    {
+        foreach (var identity in ctx.User.Identities.Where(identity => identity.IsAuthenticated))
+        {
+            if (Guid.TryParse(identity.FindFirst("Jellyfin-UserId")?.Value, out userId)
+                && userId != Guid.Empty)
+                return true;
+        }
+
+        userId = Guid.Empty;
+        return false;
     }
 
     public static bool TryGetUserId(this ActionExecutingContext ctx, out Guid userId)

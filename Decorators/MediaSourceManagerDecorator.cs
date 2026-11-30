@@ -42,6 +42,7 @@ public sealed class MediaSourceManagerDecorator : IMediaSourceManager
         ILogger<MediaSourceManagerDecorator> log,
         IHttpContextAccessor http,
         IUserDataManager userDataManager,
+        IUserManager userManager,
         IDirectoryService directoryService,
         IServerConfigurationManager config,
         Lazy<ISubtitleManager> subtitleManager,
@@ -81,6 +82,7 @@ public sealed class MediaSourceManagerDecorator : IMediaSourceManager
             this,
             inner,
             libraryManager,
+            userManager,
             log,
             http,
             manager,
@@ -207,22 +209,27 @@ public sealed class MediaSourceManagerDecorator : IMediaSourceManager
         string? liveStreamId,
         bool enablePathSubstitution,
         CancellationToken cancellationToken
-    ) =>
-        _inner.GetMediaSource(
+    )
+    {
+        // Keep replaced subtitle sources scoped to the authenticated Jellyfin viewer.
+        var viewerId = _http.ReadRequest(
+            ctx => ctx.TryGetAuthenticatedViewerId(out var id) ? id : Guid.Empty,
+            Guid.Empty
+        );
+        if (viewerId != Guid.Empty && Guid.TryParse(mediaSourceId, out var sourceId)
+            && _manager.Value.ReplacementFor(sourceId, viewerId) is { } replacement)
+        {
+            mediaSourceId = replacement.ToString("N");
+        }
+
+        return _inner.GetMediaSource(
             item,
-            // Subtitles of a version a stream sync replaced since the client listed it.
-            Guid.TryParse(mediaSourceId, out var id)
-            && _manager.Value.ReplacementFor(
-                id,
-                _http.ReadRequest(ctx => ctx.TryGetUserId(out var u) ? u : Guid.Empty, Guid.Empty)
-            )
-                is { } replacement
-                ? replacement.ToString("N")
-                : mediaSourceId,
+            mediaSourceId,
             liveStreamId,
             enablePathSubstitution,
             cancellationToken
         );
+    }
 
     public async Task<LiveStreamResponse> OpenLiveStream(
         LiveStreamRequest request,

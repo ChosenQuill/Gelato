@@ -154,8 +154,7 @@ internal sealed class StreamProbe(
             {
                 await Task.Delay(ProbeLaterDelay).ConfigureAwait(false);
 
-                // A copy from the database: the probe points the item at a temporary file while it
-                // runs, and the cached instance serves the playback meanwhile.
+                // A copy from the database keeps the cached instance available to playback.
                 if (
                     _libraryManager.RetrieveItem(rowId) is not Video row
                     || row.GelatoData<string>("mediaInfo") != RemuxDbService.SourceRemuxDb
@@ -168,8 +167,11 @@ internal sealed class StreamProbe(
 
                 var libraryOptions = _libraryManager.GetLibraryOptions(row);
                 var before = remuxDb.GetStreams(rowId);
-                await ProbeStreamAsync(row, row.Path, CancellationToken.None)
-                    .ConfigureAwait(false);
+                if (!await ProbeStreamAsync(row, CancellationToken.None).ConfigureAwait(false))
+                {
+                    remuxDb.RestoreStreams(rowId, before);
+                    return;
+                }
 
                 // As a writer of the movie's rows: a sync meanwhile may have deleted this one, and
                 // saving it would bring it back.
@@ -207,109 +209,57 @@ internal sealed class StreamProbe(
         });
     }
 
-    internal async Task ProbeStreamAsync(Video owner, string streamUrl, CancellationToken ct)
+    internal async Task<bool> ProbeStreamAsync(Video owner, CancellationToken ct)
     {
-        // Named after the row, not the release: Jellyfin's probe takes subtitle files named like
-        // the release, which is how Gelato saves them, into the row's streams at index 0 and
-        // numbers the file's own after them. A file saved after a PlaybackInfo then moved every
-        // index the player had at the next probe. Saved files are listed after the file's
-        // streams instead (GetMediaStreamsWithExternalSubs).
-        var tmpStrm = Path.Combine(Path.GetTempPath(), $"gelato-probe-{owner.Id:N}.strm");
-        await File.WriteAllTextAsync(tmpStrm, streamUrl, ct).ConfigureAwait(false);
+        if (!owner.IsStreamRow() || owner.IsShortcut
+            || !Uri.TryCreate(owner.Path, UriKind.Absolute, out var uri)
+            || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+            return false;
 
-        var origPath = owner.Path;
-        var origShortcut = owner.IsShortcut;
-        owner.Path = tmpStrm;
-        owner.IsShortcut = true;
-        owner.DateModified = new FileInfo(tmpStrm).LastWriteTimeUtc;
+        var probe = FindProbeProvider(owner);
+        if (probe is null)
+        {
+            _log.LogWarning("No registered Jellyfin video probe for Gelato stream {Id}", owner.Id);
+            return false;
+        }
 
-        // The probe's full refresh also downloads the library's subtitle languages, before the
-        // playback that waits for the probe starts: a subtitle provider that took 20 to 60 s per
-        // file held the click that long. The searches inside the probe find nothing, and the
-        // download runs in the background once the probe is done.
+        var wasProbing = SubtitleManagerDecorator.Probing.Value;
         SubtitleManagerDecorator.Probing.Value = true;
-        var probed = false;
         try
         {
-            _log.LogInformation(
-                "Probing stream for {Id} via {Url}",
-                owner.Id,
-                Redact.Url(streamUrl)
-            );
-
+            _log.LogInformation("Probing Gelato HTTP stream {Id}", owner.Id);
             var options = new MetadataRefreshOptions(directoryService)
             {
                 EnableRemoteContentProbe = true,
                 MetadataRefreshMode = MetadataRefreshMode.FullRefresh,
             };
-
-            var probeProvider = FindProbeProvider(owner);
-            if (probeProvider is not null)
-            {
-                // Call the ffprobe provider directly instead of going through
-                // RefreshMetadata.
-                //
-                // RefreshMetadata runs the whole metadata pipeline, and with
-                // FullRefresh that includes ExecuteRemoteProviders - so every
-                // stream probe also re-queried OMDb/TMDb for the item. On a
-                // library browsed through Gelato that is a remote metadata
-                // lookup per probe, and it is where the recurring
-                // "Error in The Open Movie Database" JsonException spam comes
-                // from: OMDb returns malformed JSON for some season payloads
-                // and the probe drags that call along every time.
-                //
-                // The probe provider on its own does exactly what is wanted
-                // here - read the container's streams - and nothing else. The
-                // caller already persists the result with
-                // UpdateToRepositoryAsync and runs segment providers itself, so
-                // no other part of the pipeline is needed. It also keeps image
-                // fetchers away from the item while its path points at the
-                // temporary .strm file.
-                await probeProvider.FetchAsync(owner, options, ct).ConfigureAwait(false);
-            }
-            else
-            {
-                // No probe provider resolved - fall back to the old path rather
-                // than silently skipping the probe. Logged at information: this
-                // path used to be taken on every probe without anyone noticing.
-                _log.LogInformation(
-                    "No probe provider available for {Id}, falling back to RefreshMetadata",
-                    owner.Id
-                );
-                await owner.RefreshMetadata(options, ct).ConfigureAwait(false);
-            }
-            probed = true;
+            // The probe understands canonical HTTP paths. Leave the shared row's path and
+            // shortcut fields alone throughout the probe so other requests can read or save it.
+            await probe.FetchAsync(owner, options, ct).ConfigureAwait(false);
+            if (string.IsNullOrWhiteSpace(owner.Container) || (owner.RunTimeTicks ?? 0) <= 0
+                || !_inner.GetMediaStreams(owner.Id).Any(stream => stream.Type == MediaStreamType.Video))
+                return false;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            // The playback went away or the pre-probe ran out of time: the caller decides what
-            // that is, and saving after it would fail on the same token anyway.
             throw;
         }
         catch (ProbedItemDeletedException)
         {
-            // Deleted while it was probed: SaveProbedAsync finds it gone and says so.
+            return false;
         }
         catch (Exception ex)
         {
-            _log.LogError(ex, "Stream probe failed for {Id}", owner.Id);
+            _log.LogWarning("Gelato stream probe failed for {Id}: {Reason}", owner.Id, ex.GetType().Name);
+            return false;
         }
         finally
         {
-            SubtitleManagerDecorator.Probing.Value = false;
-            owner.Path = origPath;
-            owner.IsShortcut = origShortcut;
-            try
-            {
-                File.Delete(tmpStrm);
-            }
-            catch
-            { /* best effort */
-            }
+            SubtitleManagerDecorator.Probing.Value = wasProbing;
         }
 
-        if (probed)
-            DownloadSubtitlesLater(owner.Id);
+        DownloadSubtitlesLater(owner.Id);
+        return true;
     }
 
     private readonly System.Collections.Concurrent.ConcurrentDictionary<
@@ -333,8 +283,7 @@ internal sealed class StreamProbe(
             SubtitleManagerDecorator.ForProbedRow.Value = true;
             try
             {
-                // A copy from the database, with the stream's own path: the cached instance may
-                // be probed again meanwhile, which points it at a temporary file.
+                // Read the stored stream and its library options for background subtitle work.
                 if (
                     _libraryManager.RetrieveItem(rowId) is not Video row
                     || row is not (Movie or Episode)

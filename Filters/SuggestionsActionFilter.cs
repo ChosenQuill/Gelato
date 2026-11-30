@@ -154,7 +154,7 @@ public sealed class SuggestionsActionFilter(
                 seen.Add(row.Dto.CategoryId);
                 lead = RemoteTitles.Lead(
                     row.Titles,
-                    t => remoteTitles.Matches(row.Held, t),
+                    t => remoteTitles.Matches(row.Held, t, user?.Id),
                     [.. hidden, row.Dto.CategoryId],
                     user,
                     limit,
@@ -171,7 +171,7 @@ public sealed class SuggestionsActionFilter(
                 lead =
                 [
                     .. row
-                        .Titles.Where(t => remoteTitles.Matches(row.Held, t).Count == 0)
+                        .Titles.Where(t => remoteTitles.Matches(row.Held, t, user?.Id).Count == 0)
                         .Where(t => seen.Add(t.Item.Id))
                         .Take(room),
                 ];

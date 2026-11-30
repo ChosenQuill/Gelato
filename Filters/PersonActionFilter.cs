@@ -426,7 +426,8 @@ public class PersonActionFilter(
             var matches = SearchActionFilter.FindMatches(libraryItems, title.Item);
             if (
                 matches.Count == 0
-                && manager.GetInsertedId(StremioUri.FromBaseItem(title.Item)!.ToGuid()) is { } opened
+                && user is not null
+                && manager.GetInsertedId(StremioUri.FromBaseItem(title.Item)!.ToGuid(), user.Id) is { } opened
                 && libraryManager.GetItemById(opened) is { } openedItem
             )
                 matches = [openedItem];
