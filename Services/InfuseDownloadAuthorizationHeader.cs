@@ -17,18 +17,11 @@ internal sealed class InfuseDownloadAuthorizationHeader : IStartupFilter
                 // Jellyfin 12 reads MediaBrowser credentials from Authorization. Normalize the
                 // Infuse download header before Jellyfin authenticates and checks access.
                 if (
-                    HttpMethods.IsGet(request.Method)
+                    IsStaticDownload(request)
                     && !headers.ContainsKey("Authorization")
                     && headers.TryGetValue("X-Emby-Authorization", out var legacy)
                     && legacy.Count == 1
                     && legacy[0]?.StartsWith("MediaBrowser ", StringComparison.OrdinalIgnoreCase) == true
-                    && headers.UserAgent.Count == 1
-                    && headers.UserAgent[0]?.StartsWith("Infuse-Download/", StringComparison.OrdinalIgnoreCase) == true
-                    && IsVideoStream(request.Path)
-                    && request.Query.TryGetValue("Static", out var staticValue)
-                    && staticValue.Count == 1
-                    && bool.TryParse(staticValue[0], out var isStatic)
-                    && isStatic
                 )
                 {
                     headers.Authorization = legacy;
@@ -40,6 +33,16 @@ internal sealed class InfuseDownloadAuthorizationHeader : IStartupFilter
             configure(app);
         };
     }
+
+    internal static bool IsStaticDownload(HttpRequest request) =>
+        HttpMethods.IsGet(request.Method)
+        && request.Headers.UserAgent.Count == 1
+        && request.Headers.UserAgent[0]?.StartsWith("Infuse-Download/", StringComparison.OrdinalIgnoreCase) == true
+        && IsVideoStream(request.Path)
+        && request.Query.TryGetValue("Static", out var value)
+        && value.Count == 1
+        && bool.TryParse(value[0], out var isStatic)
+        && isStatic;
 
     private static bool IsVideoStream(PathString path)
     {

@@ -70,6 +70,22 @@ internal sealed class PlaybackPreparation(
         CancellationToken ct
     )
     {
+        var sources = await PrepareAsync(item, user, allowMediaProbe, enablePathSubstitution, ct)
+            .ConfigureAwait(false);
+        // Even when preparation was shared, only this request can relay its selected source.
+        if (item.IsGelatoPlaybackItem() && _http.HttpContext is { } context)
+            InfuseDownloadStream.MarkSelectedSource(context, sources, _libraryManager);
+        return sources;
+    }
+
+    private async Task<IReadOnlyList<MediaSourceInfo>> PrepareAsync(
+        BaseItem item,
+        User user,
+        bool allowMediaProbe,
+        bool enablePathSubstitution,
+        CancellationToken ct
+    )
+    {
         if (_http.ReadRequest(ctx => ctx.GetActionName().IsNativeVideoStreamAction(), false))
         {
             var viewerId = _http.ReadRequest(

@@ -35,6 +35,18 @@ public class ServiceRegistrator : IPluginServiceRegistrator
     public void RegisterServices(IServiceCollection services, IServerApplicationHost host)
     {
         services.AddSingleton<IStartupFilter, InfuseDownloadAuthorizationHeader>();
+        services.AddHttpClient(MediaBrowser.Common.Net.NamedClient.Default)
+            .AddHttpMessageHandler(sp => new InfuseDownloadStream(
+                sp.GetRequiredService<Microsoft.AspNetCore.Http.IHttpContextAccessor>(),
+                sp.GetRequiredService<IHttpClientFactory>()));
+        services.AddHttpClient(InfuseDownloadStream.ClientName)
+            .RemoveAllLoggers()
+            .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+            {
+                ConnectCallback = StreamHosts.ConnectAsync,
+                UseCookies = false,
+                UseProxy = false
+            });
         services.AddSingleton<InsertActionFilter>();
         services.AddSingleton<SearchActionFilter>();
         services.AddSingleton<PersonActionFilter>();
