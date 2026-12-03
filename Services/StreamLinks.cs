@@ -30,11 +30,13 @@ public static class StreamLinks
         Uri uri,
         TimeSpan timeout,
         CancellationToken aborted,
-        RangeHeaderValue? range = null
+        RangeHeaderValue? range = null,
+        RangeConditionHeaderValue? ifRange = null
     )
     {
-        var request = new HttpRequestMessage(HttpMethod.Get, uri);
+        using var request = new HttpRequestMessage(HttpMethod.Get, uri);
         request.Headers.Range = range;
+        request.Headers.IfRange = ifRange;
 
         // Disposing the source when the headers are in stops its timer, so the body is not cut.
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(aborted);

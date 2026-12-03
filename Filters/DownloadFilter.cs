@@ -1,7 +1,9 @@
+using System.Net;
+using System.Net.Http.Headers;
+using Gelato.Services;
 using Jellyfin.Database.Implementations.Entities;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
-using Gelato.Services;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Filters;
@@ -40,7 +42,8 @@ public sealed class DownloadFilter(
         User? user = ctx.TryGetUserId(out var userId) ? userManager.GetUserById(userId) : null;
 
         var mediaSourceIdStr = ctx.HttpContext.Items["MediaSourceId"] as string;
-        var hasMediaSourceId = Guid.TryParse(mediaSourceIdStr, out var mediaSourceId);
+        var hasMediaSourceId =
+            Guid.TryParse(mediaSourceIdStr, out var mediaSourceId) && mediaSourceId != Guid.Empty;
 
         var item = library.GetItemById<Video>(hasMediaSourceId ? mediaSourceId : guid, user);
 
@@ -58,7 +61,7 @@ public sealed class DownloadFilter(
                         .ToList();
 
             // Streams are only synced for a user. A title nobody has opened yet has none without
-            // one, and its own gelato:// path is nothing to fetch: Jellyfin answers that.
+            // one, and its own gelato:// path is nothing to fetch.
             var streamUris = paths
                 .Select(StreamLinks.AsHttpUri)
                 .Where(u => u != null)
@@ -69,12 +72,57 @@ public sealed class DownloadFilter(
             {
                 var aborted = ctx.HttpContext.RequestAborted;
                 var client = httpClientFactory.CreateClient(StreamHosts.ClientName);
+                var requestHeaders = ctx.HttpContext.Request.Headers;
+                var response = ctx.HttpContext.Response;
+                // Match Jellyfin's local-file behavior for unsupported units and multiple ranges.
+                var range =
+                    RangeHeaderValue.TryParse(requestHeaders.Range.ToString(), out var parsed)
+                    && parsed.Unit.Equals("bytes", StringComparison.OrdinalIgnoreCase)
+                    && parsed.Ranges.Count == 1
+                        ? parsed
+                        : null;
+                RangeConditionHeaderValue? ifRange = null;
+                if (range is not null)
+                    RangeConditionHeaderValue.TryParse(
+                        requestHeaders.IfRange.ToString(),
+                        out ifRange
+                    );
 
                 for (var i = 0; i < streamUris.Count; i++)
                 {
                     var streamUri = streamUris[i]!;
-                    var resp = await StreamLinks.TryGetAsync(client, streamUri, HeadersTimeout, aborted);
-                    if (resp is null || !resp.IsSuccessStatusCode)
+                    var resp = await StreamLinks.TryGetAsync(
+                        client,
+                        streamUri,
+                        HeadersTimeout,
+                        aborted,
+                        range,
+                        ifRange
+                    );
+                    var contentRange = resp?.Content.Headers.ContentRange;
+                    if (
+                        range is not null
+                        && resp?.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable
+                    )
+                    {
+                        if (
+                            contentRange is { HasLength: true, HasRange: false }
+                            && contentRange.Unit.Equals("bytes", StringComparison.OrdinalIgnoreCase)
+                        )
+                            response.Headers.ContentRange = contentRange.ToString();
+
+                        resp.Dispose();
+                        ctx.Result = new StatusCodeResult(StatusCodes.Status416RangeNotSatisfiable);
+                        return;
+                    }
+
+                    // The origin owns the range. FileStreamResult cannot seek an HTTP body.
+                    var partial =
+                        resp?.StatusCode == HttpStatusCode.PartialContent
+                        && range is not null
+                        && contentRange is { HasRange: true }
+                        && contentRange.Unit.Equals("bytes", StringComparison.OrdinalIgnoreCase);
+                    if (resp is null || (resp.StatusCode != HttpStatusCode.OK && !partial))
                     {
                         // No URL in the log: stream links carry the debrid key.
                         log.LogWarning(
@@ -88,7 +136,7 @@ public sealed class DownloadFilter(
                         continue;
                     }
 
-                    ctx.HttpContext.Response.RegisterForDispose(resp);
+                    response.RegisterForDispose(resp);
 
                     var stream = await resp.Content.ReadAsStreamAsync(aborted);
 
@@ -103,15 +151,26 @@ public sealed class DownloadFilter(
                             fileName = "download";
                     }
 
-                    if (resp.Content.Headers.ContentLength is { } len)
-                    {
-                        ctx.HttpContext.Response.ContentLength = len;
-                    }
+                    response.ContentLength = resp.Content.Headers.ContentLength;
+                    if (partial)
+                        response.Headers.ContentRange = contentRange!.ToString();
+                    response.StatusCode = (int)resp.StatusCode;
+                    if (
+                        partial
+                        || resp.Headers.AcceptRanges.Contains(
+                            "bytes",
+                            StringComparer.OrdinalIgnoreCase
+                        )
+                    )
+                        response.Headers.AcceptRanges = "bytes";
+                    if (resp.Headers.ETag is { } etag)
+                        response.Headers.ETag = etag.ToString();
+                    if (resp.Content.Headers.LastModified is { } modified)
+                        response.GetTypedHeaders().LastModified = modified;
 
                     ctx.Result = new FileStreamResult(stream, contentType)
                     {
                         FileDownloadName = fileName,
-                        EnableRangeProcessing = true,
                     };
                     return;
                 }
@@ -123,6 +182,12 @@ public sealed class DownloadFilter(
                     Content = "None of the title's streams answered. Try again later.",
                     ContentType = "text/plain",
                 };
+                return;
+            }
+
+            if (item.IsGelatoPlaybackItem())
+            {
+                ctx.Result = new NotFoundResult();
                 return;
             }
         }

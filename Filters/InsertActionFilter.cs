@@ -33,6 +33,10 @@ public class InsertActionFilter(
         var viewer = ctx.HttpContext.TryGetAuthenticatedViewerId(out var viewerId)
             ? userManager.GetUserById(viewerId)
             : null;
+        Guid? downloadItemId =
+            ctx.GetActionName() == "GetDownload" && ctx.TryGetRouteGuid(out var originalDownloadId)
+                ? originalDownloadId
+                : null;
 
         // The action runs with the media source it names kept for the request (see
         // KeepMediaSourceId), taken after the ids below are redirected.
@@ -47,7 +51,7 @@ public class InsertActionFilter(
                     ctx.NamesSourceAsItem()
                 );
             }
-            KeepMediaSourceId(ctx);
+            KeepMediaSourceId(ctx, downloadItemId);
             return inner();
         }
 
@@ -456,7 +460,7 @@ public class InsertActionFilter(
     /// its arguments, a body's properties, its route or its query, under "MediaSourceId" in the
     /// request's items: MediaSourceManagerDecorator prepares that source for playback.
     /// </summary>
-    private static void KeepMediaSourceId(ActionExecutingContext ctx)
+    private static void KeepMediaSourceId(ActionExecutingContext ctx, Guid? downloadItemId)
     {
         if (ctx.HttpContext.Items.ContainsKey(MediaSourceIdKey))
             return;
@@ -467,6 +471,17 @@ public class InsertActionFilter(
             || TryFromQuery(ctx.HttpContext.Request, out id)
         )
         {
+            // GetDownload binds only itemId. If the source query echoes a search result's id,
+            // carry it over to the materialized item with the route. Preserve a distinct source.
+            if (
+                downloadItemId is { } originalId
+                && Guid.TryParse(id, out var sourceId)
+                && sourceId == originalId
+                && ctx.TryGetRouteGuid(out var resolvedId)
+                && resolvedId != originalId
+            )
+                id = resolvedId.ToString("N");
+
             if (!string.IsNullOrWhiteSpace(id))
                 ctx.HttpContext.Items[MediaSourceIdKey] = id;
         }
