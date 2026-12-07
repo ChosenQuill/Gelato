@@ -753,7 +753,9 @@ public class GelatoStremioProvider(
         meta.App_Extras.HasWatchProviders = movie.WatchProviders?.Any() ?? false;
     }
 
-    public async Task<List<StremioStream>> GetStreamsAsync(StremioUri uri)
+    public Task<List<StremioStream>> GetStreamsAsync(StremioUri uri) => GetStreamsAsync(uri, CancellationToken.None);
+
+    internal async Task<List<StremioStream>> GetStreamsAsync(StremioUri uri, CancellationToken ct)
     {
         if (StreamsAhead.TryTake(StreamsKey(uri)) is { } ahead)
         {
@@ -761,16 +763,16 @@ public class GelatoStremioProvider(
                 "GetStreamsAsync: taking the answer asked for ahead for {Id}",
                 uri.ExternalId
             );
-            return await ahead.ConfigureAwait(false);
+            return await ahead.WaitAsync(ct).ConfigureAwait(false);
         }
 
-        return await GetStreamsAsync(uri.ExternalId, uri.MediaType);
+        return await GetStreamsAsync(uri.ExternalId, uri.MediaType, ct);
     }
 
-    private async Task<List<StremioStream>> GetStreamsAsync(string id, StremioMediaType mediaType)
+    private async Task<List<StremioStream>> GetStreamsAsync(string id, StremioMediaType mediaType, CancellationToken ct = default)
     {
         var manifest = await GetManifestAsync().ConfigureAwait(false);
-        return await addon.GetStreamsAsync(id, mediaType, IsAioStreams(manifest));
+        return await addon.GetStreamsAsync(id, mediaType, IsAioStreams(manifest), ct);
     }
 
     public async Task<List<StremioSubtitle>> GetSubtitlesAsync(

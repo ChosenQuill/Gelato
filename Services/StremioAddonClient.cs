@@ -3,6 +3,14 @@ using Microsoft.Extensions.Logging;
 
 namespace Gelato.Services;
 
+internal sealed class StreamRateLimitException(System.Net.Http.Headers.RetryConditionHeaderValue? retryAfter)
+    : HttpRequestException("The addon temporarily limited stream lookups.", null, System.Net.HttpStatusCode.TooManyRequests)
+{
+    public TimeSpan Delay { get; } = retryAfter?.Delta
+        ?? (retryAfter?.Date - DateTimeOffset.UtcNow)
+        ?? TimeSpan.FromSeconds(15);
+}
+
 /// <summary>
 /// One Stremio addon (AIOStreams), asked over HTTP: it owns the addon's base URL, the timeout, how
 /// a resource's URL is built and what a failed request logs. What the answers mean (the manifest's
@@ -61,7 +69,10 @@ public class StremioAddonClient(string baseUrl, IHttpClientFactory http, ILogger
     /// <see cref="HttpRequestException"/> carrying it (logged as a warning); a failure to reach or
     /// parse it is logged as an error and thrown.
     /// </summary>
-    protected virtual async Task<T?> GetJsonAsync<T>(string url, string? userAgent = null)
+    protected virtual Task<T?> GetJsonAsync<T>(string url, string? userAgent = null) =>
+        SendJsonAsync<T>(url, userAgent, CancellationToken.None);
+
+    private async Task<T?> SendJsonAsync<T>(string url, string? userAgent, CancellationToken ct)
     {
         // The base URL carries the user's addon config, so only the resource after it is logged.
         var resource = url.StartsWith(baseUrl, StringComparison.Ordinal)
@@ -75,11 +86,14 @@ public class StremioAddonClient(string baseUrl, IHttpClientFactory http, ILogger
 
         try
         {
-            var c = NewClient();
+            using var c = NewClient();
             using var request = new HttpRequestMessage(HttpMethod.Get, url);
             if (userAgent is not null)
                 request.Headers.UserAgent.ParseAdd(userAgent);
-            var resp = await c.SendAsync(request).ConfigureAwait(false); // No using statement
+            using var resp = await c.SendAsync(request, ct).ConfigureAwait(false);
+            var streamLookup = typeof(T) == typeof(StremioStreamsResponse);
+            if (streamLookup && resp.StatusCode == System.Net.HttpStatusCode.TooManyRequests)
+                throw new StreamRateLimitException(resp.Headers.RetryAfter);
 
             if (!resp.IsSuccessStatusCode)
             {
@@ -97,11 +111,18 @@ public class StremioAddonClient(string baseUrl, IHttpClientFactory http, ILogger
                 );
             }
 
-            await using var s = await resp.Content.ReadAsStreamAsync().ConfigureAwait(false);
-            return await JsonSerializer.DeserializeAsync<T>(s, JsonOpts).ConfigureAwait(false);
+            await using var s = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+            var answer = await JsonSerializer.DeserializeAsync<T>(s, JsonOpts, ct).ConfigureAwait(false);
+            // AIOStreams returns HTTP 200 and one error card for a throttled Stremio resource.
+            // Treating it as an ordinary empty list can discard usable rows during a refresh.
+            if (answer is StremioStreamsResponse { Streams: [var only] }
+                && string.IsNullOrEmpty(only.Url) && string.IsNullOrEmpty(only.InfoHash)
+                && only.Description == "Rate Limit Exceeded")
+                throw new StreamRateLimitException(resp.Headers.RetryAfter);
+            return answer;
         }
         // A non-success status was logged above; the exception only carries it to the caller.
-        catch (Exception ex) when (ex is not HttpRequestException { StatusCode: not null })
+        catch (Exception ex) when (!ct.IsCancellationRequested && ex is not HttpRequestException { StatusCode: not null })
         {
             // A timeout or a refused connection says all it has to in its message: with the stack
             // trace, an addon that was down filled the log by the hundred megabytes.
@@ -137,13 +158,15 @@ public class StremioAddonClient(string baseUrl, IHttpClientFactory http, ILogger
     public async Task<List<StremioStream>> GetStreamsAsync(
         string id,
         StremioMediaType mediaType,
-        bool aioStreams
+        bool aioStreams,
+        CancellationToken ct = default
     )
     {
-        var r = await GetJsonAsync<StremioStreamsResponse>(
-            BuildUrl(["stream", Kind(mediaType), id]),
-            aioStreams ? AioStreamsUserAgent : null
-        );
+        var url = BuildUrl(["stream", Kind(mediaType), id]);
+        var agent = aioStreams ? AioStreamsUserAgent : null;
+        var r = ct.CanBeCanceled
+            ? await SendJsonAsync<StremioStreamsResponse>(url, agent, ct)
+            : await GetJsonAsync<StremioStreamsResponse>(url, agent);
         return r?.Streams ?? [];
     }
 

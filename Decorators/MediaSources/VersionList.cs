@@ -94,7 +94,8 @@ internal sealed class VersionList(
                 uri?.ToString()
             );
         }
-        else if (uri is not null && !isStreamRow && !manager.HasStreamSync(cacheKey, syncItemId))
+        else if (uri is not null && !isStreamRow && !manager.HasStreamSync(cacheKey, syncItemId)
+            && !_http.ReadRequest(ctx => Filters.SeasonDownloadPreparation.AlreadyLookedUp(ctx, item.Id, userId), false))
         {
             var playback = _http.ReadRequest(ctx => ctx.IsPlaybackRequest(), false);
             decorator.Sync.SyncNow(item, userId, uri, cacheKey, playback);

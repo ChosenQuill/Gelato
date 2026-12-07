@@ -23,6 +23,7 @@ public class InsertActionFilter(
 ) : IAsyncActionFilter, IOrderedFilter
 {
     private readonly KeyLock _lock = new();
+    private readonly SeasonDownloadPreparation _downloads = new(manager, libraryManager);
     public int Order => 1;
 
     public async Task OnActionExecutionAsync(
@@ -40,7 +41,7 @@ public class InsertActionFilter(
 
         // The action runs with the media source it names kept for the request (see
         // KeepMediaSourceId), taken after the ids below are redirected.
-        Task<ActionExecutedContext> next()
+        async Task next()
         {
             // A client plays the version it listed, whose row a stream sync may have replaced
             // since. Not for writes: deleting a version that is gone must not delete another.
@@ -52,7 +53,8 @@ public class InsertActionFilter(
                 );
             }
             KeepMediaSourceId(ctx, downloadItemId);
-            return inner();
+            if (await _downloads.PrepareAsync(ctx, viewer))
+                await inner();
         }
 
         if (viewer is null && ctx.GetActionName().IsNativeVideoStreamAction())
