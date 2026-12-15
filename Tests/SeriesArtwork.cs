@@ -22,6 +22,8 @@ try
 {
     await Run(directory.FullName);
     Console.WriteLine("Series artwork repair scenarios passed.");
+    await EpisodeArtworkScenarios.Run(directory.FullName);
+    Console.WriteLine("Episode artwork scenarios passed.");
 }
 finally
 {

@@ -8,6 +8,7 @@ using MediaBrowser.Model.Drawing;
 using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.Entities;
 using Microsoft.Extensions.Logging;
+using Microsoft.AspNetCore.Http;
 
 namespace Gelato.Decorators;
 
@@ -17,7 +18,8 @@ public sealed class ImageProcessorDecorator(
     Lazy<ProviderManagerDecorator> providerManager,
     Lazy<ILibraryManager> libraryManager,
     ILogger<ImageProcessorDecorator> log,
-    GelatoCache cache
+    GelatoCache cache,
+    IHttpContextAccessor http
 ) : IImageProcessor
 {
     // Remote images that answered with an error, and until when they are left alone. A still of an
@@ -76,6 +78,15 @@ public sealed class ImageProcessorDecorator(
         ImageProcessingOptions options
     )
     {
+        var context = http.HttpContext;
+        var inherited = context?.Items[typeof(EpisodeArtwork.Request)] as EpisodeArtwork.Request;
+        if (inherited is not null && options.Item?.Id == inherited.Parent.Series.Id)
+        {
+            // If the selected parent file disappeared, never resolve its sidecar on behalf of an episode.
+            if (options.Image?.Path != inherited.Parent.Image.Path || !EpisodeArtwork.HasBytes(options.Image))
+                throw NotFound(options);
+            return await inner.ProcessImage(options).ConfigureAwait(false);
+        }
         var imagePath = options.Image?.Path;
         if (imagePath is not null && options.Item is not null)
         {
@@ -93,7 +104,7 @@ public sealed class ImageProcessorDecorator(
                             Redact.Url(url),
                             options.Item.Id
                         );
-                        throw NotFound(options);
+                        return await InheritOrThrow(options, inherited, context).ConfigureAwait(false);
                     }
 
                     try
@@ -147,11 +158,26 @@ public sealed class ImageProcessorDecorator(
                 // own placeholder, because it cannot tell the two apart.
                 var current = new FileInfo(options.Image!.Path);
                 if (!current.Exists || current.Length == 0)
-                    throw NotFound(options);
+                    return await InheritOrThrow(options, inherited, context).ConfigureAwait(false);
             }
         }
 
         return await inner.ProcessImage(options).ConfigureAwait(false);
+    }
+
+    private Task<(string Path, string? MimeType, DateTime DateModified)> InheritOrThrow(
+        ImageProcessingOptions options, EpisodeArtwork.Request? inherited, HttpContext? context)
+    {
+        if (inherited is null || context is null || options.Item?.Id != inherited.EpisodeId
+            || options.Image?.Type != ImageType.Primary || options.ImageIndex != 0
+            || !EpisodeArtwork.HasBytes(inherited.Parent.Image))
+            throw NotFound(options);
+
+        EpisodeArtwork.DisableCaching(context.Request);
+        options.Item = inherited.Parent.Series;
+        options.ItemId = inherited.Parent.Series.Id;
+        options.Image = inherited.Parent.Image;
+        return inner.ProcessImage(options);
     }
 
     private static FileNotFoundException NotFound(ImageProcessingOptions options) =>

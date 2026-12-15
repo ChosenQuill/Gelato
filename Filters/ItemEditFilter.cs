@@ -82,8 +82,9 @@ public sealed class ItemEditFilter(ItemEditLocks locks, ILibraryManager libraryM
         if (ctx.GetActionName() is "SetItemImage" or "SetItemImageByIndex"
             && string.Equals(ctx.RouteData.Values["imageType"]?.ToString(), "Primary", StringComparison.OrdinalIgnoreCase)
             && ctx.TryGetRouteGuid(out var imageId)
-            && libraryManager.GetItemById(imageId) is MediaBrowser.Controller.Entities.TV.Series series
-            && series.Path.IsGelatoUri() && series.HasStremioId())
+            && libraryManager.GetItemById(imageId) is { } item
+            && (item is MediaBrowser.Controller.Entities.TV.Series && item.Path.IsGelatoUri() && item.HasStremioId()
+                || Gelato.Services.EpisodeArtwork.IsManaged(item)))
         {
             using (await locks.EnterAsync(imageId, ctx.HttpContext.RequestAborted))
                 await next();

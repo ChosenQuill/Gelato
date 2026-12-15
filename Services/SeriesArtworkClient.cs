@@ -81,10 +81,18 @@ public sealed class SeriesArtworkClient(HttpClient http, IImageProcessor images)
             // leaves the exact IMDb lookup available.
         }
 
+        return await GetSuggestionImage(imdb, episode: false, ct);
+    }
+
+    internal Task<Artwork?> FindEpisodeAsync(string imdb, CancellationToken ct) =>
+        IsImdb(imdb) ? GetSuggestionImage(imdb, episode: true, ct) : Task.FromResult<Artwork?>(null);
+
+    private async Task<Artwork?> GetSuggestionImage(string imdb, bool episode, CancellationToken ct)
+    {
         var suggestions = await ReadJson<Suggestions>(
             new Uri($"https://v3.sg.media-imdb.com/suggestion/t/{imdb}.json"), false, ct);
         var match = suggestions?.D?.FirstOrDefault(row =>
-            row?.Id == imdb && row.Qid is "tvSeries" or "tvMiniSeries");
+            row?.Id == imdb && (episode ? row.Qid == "tvEpisode" : row.Qid is "tvSeries" or "tvMiniSeries"));
         return await GetImage(match?.I?.ImageUrl, "m.media-amazon.com", ct);
     }
 

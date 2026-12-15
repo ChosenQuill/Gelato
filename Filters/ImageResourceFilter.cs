@@ -3,6 +3,7 @@ using Gelato.Services;
 using MediaBrowser.Common.Configuration;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
+using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Model.Entities;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
@@ -199,6 +200,40 @@ public sealed class ImageResourceFilter(
         Guid itemId
     )
     {
+        var values = ctx.RouteData.Values;
+        var index = (values["imageIndex"] ?? ctx.HttpContext.Request.Query["imageIndex"].ToString())?.ToString();
+        if (string.Equals(values["imageType"]?.ToString(), "Primary", StringComparison.OrdinalIgnoreCase)
+            && (string.IsNullOrEmpty(index) || index == "0"))
+        {
+            // Match Jellyfin's viewer-aware image lookup, including its empty ID for
+            // public image requests. Authorize the original episode before substituting art.
+            var claim = ctx.HttpContext.User.FindFirst("Jellyfin-UserId")?.Value;
+            var viewer = Guid.Empty;
+            if (!string.IsNullOrEmpty(claim) && !Guid.TryParse(claim, out viewer))
+            {
+                await next();
+                return;
+            }
+            var episode = libraryManager.GetItemById<Episode>(itemId, viewer);
+            if (EpisodeArtwork.IsManaged(episode))
+            {
+                var still = episode!.GetImageInfo(ImageType.Primary, 0);
+                if ((still is null || still.IsLocalFile && !EpisodeArtwork.HasBytes(still))
+                    && EpisodeArtwork.From(libraryManager.GetItemById<Series>(episode.SeriesId, viewer)) is { } parent)
+                {
+                    ctx.HttpContext.Items[typeof(EpisodeArtwork.Request)] = new EpisodeArtwork.Request(itemId, parent);
+                    if (still is null)
+                    {
+                        // Without an image record the controller returns 404 before ProcessImage.
+                        values["itemId"] = parent.Series.Id.ToString("N");
+                        values["imageType"] = parent.Image.Type.ToString();
+                        EpisodeArtwork.DisableCaching(ctx.HttpContext.Request);
+                    }
+                    await next();
+                    return;
+                }
+            }
+        }
         if (IsKnownDeadImage(ctx, itemId))
         {
             ctx.Result = new NotFoundResult();

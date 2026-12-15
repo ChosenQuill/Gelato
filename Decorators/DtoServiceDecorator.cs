@@ -3,6 +3,8 @@ using MediaBrowser.Model.MediaInfo;
 using Jellyfin.Database.Implementations.Entities; // User
 using Gelato.Services;
 using MediaBrowser.Controller.Dto;
+using MediaBrowser.Controller.Drawing;
+using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Model.Dto;
@@ -18,7 +20,8 @@ public sealed class DtoServiceDecorator(
     IHttpContextAccessor http,
     ILibraryManager libraryManager,
     IUserDataManager userDataManager,
-    ItemIdLookup idLookup
+    ItemIdLookup idLookup,
+    IImageProcessor images
 ) : IDtoService
 {
     private readonly Lazy<GelatoManager> _manager = manager;
@@ -46,6 +49,7 @@ public sealed class DtoServiceDecorator(
         }
 
         AddPrimaryVersionFields(dto, item, options, user);
+        ProjectEpisodeImage(dto, item, options, user, null);
         if (counted is not null)
         {
             CountSources([dto], [item], user);
@@ -282,12 +286,14 @@ public sealed class DtoServiceDecorator(
         {
             byId.TryAdd(candidate.Id, candidate);
         }
+        var episodeArt = new Dictionary<Guid, EpisodeArtwork?>();
         foreach (var itemDto in list)
         {
             if (!byId.TryGetValue(itemDto.Id, out var source))
                 continue;
 
             AddPrimaryVersionFields(itemDto, source, options, user);
+            ProjectEpisodeImage(itemDto, source, options, user, episodeArt);
         }
 
         if (counted is not null)
@@ -296,6 +302,29 @@ public sealed class DtoServiceDecorator(
         }
 
         return list;
+    }
+
+    private void ProjectEpisodeImage(
+        BaseItemDto dto, BaseItem item, DtoOptions options, User? user, Dictionary<Guid, EpisodeArtwork?>? bySeries)
+    {
+        if (options.GetImageLimit(ImageType.Primary) <= 0 || item is not Episode episode
+            || !EpisodeArtwork.IsManaged(episode) || dto.ImageTags?.ContainsKey(ImageType.Primary) == true
+            || episode.GetImageInfo(ImageType.Primary, 0) is not null)
+            return;
+
+        if (bySeries is null || !bySeries.TryGetValue(episode.SeriesId, out var artwork))
+        {
+            artwork = EpisodeArtwork.From(libraryManager.GetItemById<Series>(episode.SeriesId, user));
+            if (bySeries is not null)
+                bySeries[episode.SeriesId] = artwork;
+        }
+        if (artwork is null)
+            return;
+
+        var tag = images.GetImageCacheTag(artwork.Series, artwork.Image);
+        (dto.ImageTags ??= [])[ImageType.Primary] = tag;
+        if (options.ContainsField(ItemFields.PrimaryImageAspectRatio) && artwork.Image is { Width: > 0, Height: > 0 })
+            dto.PrimaryImageAspectRatio = (double)artwork.Image.Width / artwork.Image.Height;
     }
 
     public BaseItemDto GetItemByNameDto(
