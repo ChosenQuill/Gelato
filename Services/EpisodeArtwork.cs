@@ -10,8 +10,11 @@ internal sealed record EpisodeArtwork(Series Series, ItemImageInfo Image)
     private static readonly ImageType[] Preferred = [ImageType.Backdrop, ImageType.Thumb, ImageType.Primary];
 
     internal static bool IsManaged(BaseItem? item) =>
+        IsGelatoEpisode(item) && item!.HasStremioId();
+
+    internal static bool IsGelatoEpisode(BaseItem? item) =>
         item is Episode { SeriesId: var seriesId, PrimaryVersionId: null }
-        && seriesId != Guid.Empty && item.Path.IsGelatoUri() && item.HasStremioId() && !item.IsStreamRow();
+        && seriesId != Guid.Empty && item.Path.IsGelatoUri() && !item.IsStreamRow();
 
     internal static bool HasBytes(ItemImageInfo? image) =>
         image is { IsLocalFile: true, Path: { Length: > 0 } path }

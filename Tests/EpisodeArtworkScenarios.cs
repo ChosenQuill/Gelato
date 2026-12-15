@@ -142,6 +142,24 @@ internal static class EpisodeArtworkScenarios
         Check(bulk[0].Id == absent.Id && bulk[0].ImageTags[ImageType.Primary] == Path.GetFileName(backdrop)
             && bulk[1].ImageTags[ImageType.Primary] == Path.GetFileName(backdrop)
             && bulk[2].ImageTags is null, "Bulk projection did not follow item IDs");
+        // /Items always hydrates the stored path on the Episode. Without Fields=Path,ProviderIds,
+        // the outgoing DTO has neither, and the source has no joined provider-ID rows.
+        var projected = NewEpisode();
+        projected.ProviderIds.Clear();
+        var otherScheme = NewEpisode();
+        otherScheme.Path = "https://fixture.invalid/episode";
+        var noSourcePath = NewEpisode();
+        noSourcePath.Path = null;
+        var alternate = NewEpisode();
+        alternate.PrimaryVersionId = Guid.NewGuid();
+        var lean = dtos.GetBaseItemDtos([projected, local, otherScheme, noSourcePath, alternate], images);
+        Check(lean.All(dto => dto.Path is null && dto.ProviderIds is not { Count: > 0 }), "Lean DTO exposed item fields");
+        Check(lean.Single(dto => dto.Id == projected.Id).ImageTags?.GetValueOrDefault(ImageType.Primary)
+                == Path.GetFileName(backdrop), "Lean episode list lost inherited Primary without Fields=ProviderIds");
+        Check(lean.Where(dto => dto.Id != projected.Id).All(dto => dto.ImageTags is null),
+            "Lean projection crossed a non-Gelato path or alternate version");
+        Check(dtos.GetBaseItemDto(projected, new DtoOptions(false) { Fields = [MediaBrowser.Model.Querying.ItemFields.ProviderIds] })
+            .ImageTags is null, "Missing provider ID treated as omitted when the field was requested");
         Check(dtos.GetBaseItemDto(absent, images).ImageTags[ImageType.Primary] == Path.GetFileName(backdrop),
             "Single DTO did not advertise series backdrop");
         Check(dtos.GetBaseItemDto(orphan, images).ImageTags is null, "Orphan received art");

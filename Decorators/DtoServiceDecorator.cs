@@ -307,8 +307,12 @@ public sealed class DtoServiceDecorator(
     private void ProjectEpisodeImage(
         BaseItemDto dto, BaseItem item, DtoOptions options, User? user, Dictionary<Guid, EpisodeArtwork?>? bySeries)
     {
+        // The stored path and version link are always loaded. A lean /Items query omits the
+        // provider join even for a Gelato episode whose persisted Stremio ID is valid.
         if (options.GetImageLimit(ImageType.Primary) <= 0 || item is not Episode episode
-            || !EpisodeArtwork.IsManaged(episode) || dto.ImageTags?.ContainsKey(ImageType.Primary) == true
+            || !EpisodeArtwork.IsGelatoEpisode(episode)
+            || (options.ContainsField(ItemFields.ProviderIds) && !episode.HasStremioId())
+            || dto.ImageTags?.ContainsKey(ImageType.Primary) == true
             || episode.GetImageInfo(ImageType.Primary, 0) is not null)
             return;
 
