@@ -128,6 +128,10 @@ public class ServiceRegistrator : IPluginServiceRegistrator
             sp.GetRequiredService<GelatoImageProvider>()
         );
 
+        services.AddHttpClient<SeriesArtworkClient>(client => client.Timeout = TimeSpan.FromSeconds(20))
+            .RemoveAllLoggers()
+            .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false });
+
         // Register HttpClient for IntroDbClient
         services.AddHttpClient<IntroDbClient>(client =>
         {

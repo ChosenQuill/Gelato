@@ -78,6 +78,18 @@ public sealed class ItemEditFilter(ItemEditLocks locks, ILibraryManager libraryM
 {
     public async Task OnActionExecutionAsync(ActionExecutingContext ctx, ActionExecutionDelegate next)
     {
+        // A custom upload racing a background poster repair must win in either order.
+        if (ctx.GetActionName() is "SetItemImage" or "SetItemImageByIndex"
+            && string.Equals(ctx.RouteData.Values["imageType"]?.ToString(), "Primary", StringComparison.OrdinalIgnoreCase)
+            && ctx.TryGetRouteGuid(out var imageId)
+            && libraryManager.GetItemById(imageId) is MediaBrowser.Controller.Entities.TV.Series series
+            && series.Path.IsGelatoUri() && series.HasStremioId())
+        {
+            using (await locks.EnterAsync(imageId, ctx.HttpContext.RequestAborted))
+                await next();
+            return;
+        }
+
         if (ctx.GetActionName() != "UpdateItem" || !ctx.TryGetRouteGuid(out var id))
         {
             await next();
