@@ -54,7 +54,7 @@ static async Task Run(string dataPath)
     var ended = Row(1);
     ended.Status = SeriesStatus.Ended;
     var dead = Row(2);
-    Placeholder(dead, "https://live.metahub.space/poster/small/tt0000002/img");
+    Placeholder(dead, "https://images.metahub.space/poster/small/tt0000002/img");
     var retry = Row(3);
     var local = Row(4);
     local.Path = "/media/fixture";
@@ -71,7 +71,14 @@ static async Task Run(string dataPath)
     Placeholder(untrusted, "https://addon.invalid/private-poster");
     var race = Row(9);
     var redirected = Row(10);
-    var rows = new[] { ended, dead, retry, local, custom, conflict, healthy, untrusted, race, redirected };
+    var wrongId = Row(11);
+    var secondHop = Row(12);
+    var found = Row(13);
+    var otherHost = Row(14);
+    foreach (var item in new[] { wrongId, secondHop, found, otherHost })
+        Placeholder(item, $"https://images.metahub.space/poster/small/{item.ProviderIds["Imdb"]}/img");
+    var rows = new[] { ended, dead, retry, local, custom, conflict, healthy, untrusted, race, redirected,
+        wrongId, secondHop, found, otherHost };
     var phase = 1;
     var requests = new List<Uri>();
     var saved = new List<Guid>();
@@ -96,8 +103,30 @@ static async Task Run(string dataPath)
     {
         requests.Add(uri);
         var path = uri.AbsolutePath;
-        if (uri.Host == "live.metahub.space") return new(HttpStatusCode.NotFound);
-        if (uri.Host == "images.metahub.space") return Image(png);
+        static HttpResponseMessage Redirect(HttpStatusCode status, string target) =>
+            new(status) { Headers = { Location = new Uri(target) } };
+        if (uri.Host == "images.metahub.space")
+        {
+            var live = "https://live.metahub.space" + path;
+            return path.Split('/')[3] switch
+            {
+                "tt0000002" => Redirect(HttpStatusCode.TemporaryRedirect, live),
+                "tt0000007" => Redirect(HttpStatusCode.PermanentRedirect, live),
+                "tt0000011" => Redirect(HttpStatusCode.Found, "https://live.metahub.space/poster/small/tt9999999/img"),
+                "tt0000012" => Redirect(HttpStatusCode.MovedPermanently, live),
+                "tt0000013" => Redirect(HttpStatusCode.Found, live),
+                "tt0000014" => Redirect(HttpStatusCode.TemporaryRedirect, "https://other.invalid" + path),
+                _ => throw new InvalidOperationException("Unexpected placeholder")
+            };
+        }
+        if (uri.Host == "live.metahub.space")
+            return path.Split('/')[3] switch
+            {
+                "tt0000002" => new(HttpStatusCode.NotFound),
+                "tt0000007" or "tt0000013" => Image(png),
+                "tt0000012" => Redirect(HttpStatusCode.TemporaryRedirect, "https://other.invalid" + path),
+                _ => throw new InvalidOperationException("Unexpected redirect target")
+            };
         if (uri.Host == "api.tvmaze.com")
         {
             if (uri.Query == "?imdb=tt0000010")
@@ -184,6 +213,10 @@ static async Task Run(string dataPath)
     Check(saved.SequenceEqual([ended.Id, dead.Id]) && persisted.SequenceEqual(saved), "Incorrect first-pass repairs");
     Check(healthy.GetImageInfo(ImageType.Primary, 0)?.Path == healthyPath && new FileInfo(healthyPath).Length == 0,
         "Healthy lazy image replaced");
+    var livePaths = requests.Where(uri => uri.Host == "live.metahub.space").Select(uri => uri.AbsolutePath);
+    Check(livePaths.SequenceEqual(new[] { dead, healthy, secondHop, found }
+        .Select(item => $"/poster/small/{item.ProviderIds["Imdb"]}/img")),
+        "Trusted poster redirect targets differed from the four allowed single hops");
     Check(decodeFailures == 1, "Corrupt candidate did not reach pixel validation");
     Check(!requests.Any(uri => uri.Host.EndsWith(".invalid") || uri.AbsolutePath.Contains("wrong-")),
         "Followed unsafe redirect or requested conflicting art");

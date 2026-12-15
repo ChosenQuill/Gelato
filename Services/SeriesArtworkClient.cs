@@ -38,6 +38,20 @@ public sealed class SeriesArtworkClient(HttpClient http, IImageProcessor images)
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(20));
         using var res = await http.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+        if (uri.IdnHost == "images.metahub.space"
+            && res.StatusCode is HttpStatusCode.MovedPermanently or HttpStatusCode.Found
+                or HttpStatusCode.TemporaryRedirect or HttpStatusCode.PermanentRedirect
+            && res.Headers.Location is { } target && OnHost(target, "live.metahub.space")
+            && target.AbsolutePath == uri.AbsolutePath)
+        {
+            using var live = await http.GetAsync(target, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+            return IsMissingPoster(live);
+        }
+        return IsMissingPoster(res);
+    }
+
+    private static bool IsMissingPoster(HttpResponseMessage res)
+    {
         CheckRateLimit(res);
         if (!res.IsSuccessStatusCode)
             return res.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Gone;
