@@ -20,6 +20,8 @@ using Microsoft.Extensions.Logging.Abstractions;
 var directory = Directory.CreateTempSubdirectory();
 try
 {
+    await PlaybackDecisionScenarios.Run(directory.FullName);
+    Console.WriteLine("Playback decision scenarios passed.");
     await Run(directory.FullName);
     Console.WriteLine("Series artwork repair scenarios passed.");
     await EpisodeArtworkScenarios.Run(directory.FullName);
