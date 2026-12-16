@@ -21,7 +21,7 @@ public sealed class PlaybackDecisionController(
     IUserDataManager history
 ) : ControllerBase
 {
-    public sealed record RequestItem(Guid ItemId);
+    public sealed record RequestItem(Guid ItemId, bool IncludeAcquiredResume = false);
     public sealed record Result(string Decision, string Reason, Guid? ItemId = null);
 
     private User? EnrolledViewer(out string? mode)
@@ -97,7 +97,17 @@ public sealed class PlaybackDecisionController(
         var data = history.GetUserDataBatch([original, file], viewer);
         bool HasProgress(Video item) => data.GetValueOrDefault(item.Id) is not
             { PlaybackPositionTicks: 0, Played: false, PlayCount: 0, LastPlayedDate: null };
-        if (HasProgress(original) || HasProgress(file) || history.GetResumeUserData(viewer, original) != null)
+        if (HasProgress(original) || history.GetResumeUserData(viewer, original) != null)
+            return Keep("Progress");
+
+        // Older clients always start a substitute at zero. Only a resume-aware client
+        // can continue the exact file's own offset. Jellyfin increments PlayCount on
+        // start, so Played, not PlayCount, distinguishes a completed watch.
+        var resume = HasProgress(file);
+        if (resume && (mode != "auto" || !request.IncludeAcquiredResume
+            || data.GetValueOrDefault(file.Id) is not { Played: false, PlaybackPositionTicks: > 0 } state
+            || !(state.PlaybackPositionTicks < file.RunTimeTicks)
+            || history.GetResumeUserData(viewer, file) != null))
             return Keep("Progress");
 
         if (mode == "report")
@@ -107,6 +117,6 @@ public sealed class PlaybackDecisionController(
             return Keep("NotEnrolled");
         if (!await PlaybackPilot.Readable(file.Path, ct))
             return Keep("Unavailable");
-        return new Result("Acquired", "Readable", file.Id);
+        return new Result("Acquired", resume ? "Resume" : "Readable", file.Id);
     }
 }

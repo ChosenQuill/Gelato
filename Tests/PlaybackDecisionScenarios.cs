@@ -69,10 +69,11 @@ internal static class PlaybackDecisionScenarios
             _ => throw new Exception(name)
         });
         var progress = rows.Keys.ToDictionary(id => id, _ => new UserItemData { Key = "fixture" });
+        VersionResumeData? alternate = null;
         var history = InterfaceStub.For<IUserDataManager>((name, args) => name switch
         {
             "GetUserDataBatch" when args[1] == viewer => progress,
-            "GetResumeUserData" when args[0] == viewer => null,
+            "GetResumeUserData" when args[0] == viewer => args[1] == file ? alternate : null,
             _ => throw new Exception(name)
         });
         var request = new DefaultHttpContext();
@@ -82,11 +83,11 @@ internal static class PlaybackDecisionScenarios
         void Authenticate(Guid id, string api = "false", string? scheme = "Jellyfin") =>
             request.User = new ClaimsPrincipal(new ClaimsIdentity(
                 [new("Jellyfin-UserId", id.ToString()), new("Jellyfin-IsApiKey", api)], scheme));
-        async Task Expect(Video source, string reason, Guid? target = null)
+        async Task Expect(Video source, string reason, Guid? target = null, bool resume = false)
         {
-            var result = await controller.Decide(new(source.Id), default);
+            var result = await controller.Decide(new(source.Id, resume), default);
             if (reason == "Denied" && result.Result is NotFoundResult) return;
-            var decision = reason is "Candidate" or "Readable" ? "Acquired" : "Original";
+            var decision = reason is "Candidate" or "Readable" or "Resume" ? "Acquired" : "Original";
             if (result.Value != new PlaybackDecisionController.Result(decision, reason, target))
                 throw new Exception($"Expected {reason}, received {result.Value?.Reason ?? "no response"}");
         }
@@ -127,15 +128,47 @@ internal static class PlaybackDecisionScenarios
             await Expect(movie, "Unavailable");
             File.WriteAllBytes(path, [1]);
             await Expect(movie, "Readable", file.Id);
-            progress[file.Id].PlaybackPositionTicks = 12;
-            await Expect(movie, "Progress");
-            progress[file.Id].PlaybackPositionTicks = 0;
+            var started = progress[file.Id];
+            started.PlayCount = 1;
+            started.LastPlayedDate = DateTime.UtcNow;
+            started.PlaybackPositionTicks = TimeSpan.FromSeconds(16).Ticks;
+            await Expect(movie, "Progress"); // older Web cannot preserve the offset
+            await Expect(movie, "Resume", file.Id, resume: true);
+            if (progress[movie.Id].PlaybackPositionTicks != 0 || started.PlaybackPositionTicks != TimeSpan.FromSeconds(16).Ticks)
+                throw new Exception("Recommendation modified watch history");
+            Environment.SetEnvironmentVariable(mode, "report");
+            await Expect(movie, "Progress", resume: true);
+            Environment.SetEnvironmentVariable(mode, "auto");
+            Environment.SetEnvironmentVariable(pairs, Digest(episode, local));
+            await Expect(movie, "NotEnrolled", resume: true);
+            Environment.SetEnvironmentVariable(pairs, allowed);
+            File.Delete(path);
+            await Expect(movie, "Unavailable", resume: true);
+            File.WriteAllBytes(path, [1]);
+            alternate = new VersionResumeData(Guid.NewGuid(), started);
+            await Expect(movie, "Progress", resume: true);
+            alternate = null;
+            progress[movie.Id].PlaybackPositionTicks = 1;
+            await Expect(movie, "Progress", resume: true);
+            progress[movie.Id].PlaybackPositionTicks = 0;
+            started.Played = true;
+            await Expect(movie, "Progress", resume: true);
+            started.Played = false;
+            foreach (var invalid in new long[] { -1, 0, file.RunTimeTicks!.Value, file.RunTimeTicks.Value + 1 })
+            {
+                started.PlaybackPositionTicks = invalid;
+                await Expect(movie, "Progress", resume: true);
+            }
+            progress[file.Id] = new UserItemData { Key = "fixture" };
             progress[movie.Id].Played = true;
             await Expect(movie, "Progress");
             candidates = [movie, file, local];
             await Expect(movie, "Ambiguous");
             candidates = [episode, local];
             await Expect(episode, "Readable", local.Id);
+            progress[local.Id].PlaybackPositionTicks = TimeSpan.FromSeconds(16).Ticks;
+            await Expect(episode, "Resume", local.Id, resume: true);
+            progress[local.Id].PlaybackPositionTicks = 0;
             local.ProviderIds["Tvdb"] = "43";
             await Expect(episode, "IdentityConflict");
             local.ProviderIds["Tvdb"] = "42";
